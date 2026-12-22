@@ -1,81 +1,87 @@
-// src/queue/worker.js
+// worker.js
 import { Worker } from "bullmq";
 import "../config/env.js"
 import { connection } from "./connection.js";
-
 import { downloadFromR2 } from "../services/r2Download.js";
 import { uploadToR2 } from "../services/r2Upload.js";
-import { getPublicUrl } from "../services/r2Upload.js";
-
-import { convertPDFToImages } from "../services/pdfToImage.js";
-import { cropLabels } from "../services/cropService.js";
+import { processBatch } from "../services/batchProcessor.js";
+import { processPage } from "../services/pageProcessor.js";
 import { generatePDF } from "../services/pdfGenerator.js";
-
+import { getPublicUrl } from "../services/r2Upload.js";
 import fs from "fs";
-import path from "path";
 
-const worker = new Worker(
-  "pdf-processing",
-  async (job) => {
-    const { r2Key, jobId, type } = job.data;
+const worker = new Worker("pdf-processing", async (job) => {
+  const { jobId, r2Key } = job.data;
 
-    console.log(`🚀 Processing job: ${jobId}`);
+  const input = `temp/${jobId}.pdf`;
+  fs.mkdirSync(`temp/${jobId}`, { recursive: true });
 
-    const tempDir = `temp/${jobId}`;
-    const localInput = `${tempDir}/input.pdf`;
+  await downloadFromR2(r2Key, input);
 
-    // ensure temp dir
-    fs.mkdirSync(tempDir, { recursive: true });
+  // 🔹 SINGLE JOB
+  if (job.name === "single-job") {
+    const result = await processBatch(input, jobId, 1, 30, 0);
+    const output = await generatePDF(result, "A4", jobId);
 
-    try {
-      // 🔽 1. Download from R2
-      await job.updateProgress(5);
-      await downloadFromR2(r2Key, localInput);
+    await uploadToR2(output, `output/${jobId}.pdf`);
 
-      // 🖼️ 2. Convert PDF → images
-      await job.updateProgress(20);
-      const images = await convertPDFToImages(localInput, jobId);
-
-      // ✂️ 3. Crop labels
-      await job.updateProgress(50);
-      const cropped = await cropLabels(images, jobId);
-
-      // 📄 4. Generate PDF
-      await job.updateProgress(75);
-      const outputPath = await generatePDF(cropped, type, jobId);
-
-      // ☁️ 5. Upload to R2
-      const outputKey = `output/${jobId}.pdf`;
-      await uploadToR2(outputPath, outputKey);
-
-      await job.updateProgress(100);
-
-      return {
-        url: getPublicUrl(outputKey),
-      };
-    } catch (err) {
-      console.error(`❌ Job failed: ${jobId}`, err);
-      throw err; // IMPORTANT for retries
-    } finally {
-      // 🧹 Cleanup temp files
-      try {
-        fs.rmSync(tempDir, { recursive: true, force: true });
-      } catch (e) {
-        console.warn("Cleanup failed", e);
-      }
-    }
-  },
-  {
-    connection,
-    concurrency: 2, // 🔥 tune this based on CPU/RAM
-    limiter: {
-      max: 5,        // max jobs
-      duration: 1000 // per second
-    },
-    // lockDuration: 10 * 60 * 1000, // ✅ 10 minutes
-    // stalledInterval: 120000, // ✅ 2 min
+    return { url: getPublicUrl(`output/${jobId}.pdf`) };
   }
-);
+
+  // 🔹 BATCH JOB
+  if (job.name === "batch-job") {
+    const totalPages = 100;
+    const BATCH_SIZE = 10;
+
+    const promises = [];
+
+    for (let i = 0; i < totalPages; i += BATCH_SIZE) {
+      promises.push(
+        processBatch(input, jobId, i + 1, i + BATCH_SIZE, i)
+      );
+    }
+
+    const results = (await Promise.all(promises)).flat();
+    const output = await generatePDF(results, "A4", jobId);
+
+    await uploadToR2(output, `output/${jobId}.pdf`);
+
+    return { url: getPublicUrl(`output/${jobId}.pdf`) };
+  }
+
+  // 🔹 PAGE JOB (FlowProducer)
+  if (job.name === "page-job") {
+    const buffer = await processPage(input, job.data.page);
+
+    const key = `temp/${jobId}/page-${job.data.page}.png`;
+    await uploadToR2(buffer, key);
+
+    return key;
+  }
+
+  // 🔹 MERGE JOB
+  if (job.name === "merge-job") {
+    const children = await job.getChildrenValues();
+
+    const buffers = Object.values(children);
+
+    const output = await generatePDF(buffers, "A4", jobId);
+
+    await uploadToR2(output, `output/${jobId}.pdf`);
+
+    return { url: getPublicUrl(`output/${jobId}.pdf`) };
+  }
+
+}, {
+  connection,
+  concurrency: 2, // 🔥 tune this based on CPU/RAM
+  limiter: {
+    max: 5,        // max jobs
+    duration: 1000 // per second
+  },
+  // lockDuration: 10 * 60 * 1000, // ✅ 10 minutes
+  // stalledInterval: 120000, // ✅ 2 min
+});
 
 worker.on("completed", (job, result) => {
   console.log(`✅ Job ${job.id} completed`);

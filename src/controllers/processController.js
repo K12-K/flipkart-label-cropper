@@ -1,36 +1,34 @@
 // processController.js
 import { v4 as uuidv4 } from "uuid";
-import { pdfQueue } from "../queue/pdfQueue.js";
 import { uploadToR2 } from "../services/r2Upload.js";
+import { pdfQueue } from "../queue/pdfQueue.js";
+import { getPDFPageCount } from "../services/pdfUtils.js";
+import { downloadFromR2 } from "../services/r2Download.js";
+import { createFlow } from "../queue/flow.js";
 
 export const processPDF = async (req, res) => {
-  const filePath = req.file.path;
   const jobId = uuidv4();
+  const filePath = req.file.path;
 
   const r2Key = `input/${jobId}.pdf`;
-
-  // Upload to R2
   await uploadToR2(filePath, r2Key);
 
-  // Add job
-  await pdfQueue.add("process-pdf", {
-    r2Key,
-    jobId,
-    type: req.body.type,
-  }, {
-    jobId,
-    attempts: 3,
-    backoff: {
-      type: "exponential",
-      delay: 5000,
-    },
-    // removeOnComplete: true,
-    removeOnComplete: {
-      age: 3600, // keep for 1 hour
-    },
-    removeOnFail: false,
-    timeout: 300000, // ⏱️ 5 min
-  });
+  // download locally to inspect pages
+  const localPath = `temp/${jobId}.pdf`;
+  await downloadFromR2(r2Key, localPath);
 
-  res.json({ jobId });
+  const pages = await getPDFPageCount(localPath);
+
+  // 🔥 HYBRID DECISION
+  if (pages < 30) {
+    await pdfQueue.add("single-job", { r2Key, jobId });
+  } 
+  else if (pages <= 100) {
+    await pdfQueue.add("batch-job", { r2Key, jobId });
+  } 
+  else {
+    await createFlow({ r2Key, jobId, totalPages: pages });
+  }
+
+  res.json({ jobId, pages });
 };
